@@ -3,6 +3,7 @@ Train a diffusion model on images.
 """
 
 import argparse
+import os
 
 from dataset import create_loader
 from model import select_model
@@ -24,10 +25,20 @@ def main():
     dct = vars(args)
     for k in sorted(dct):
         print(k, dct[k])
-    print()    
-    
+    print()
+
+    # Get HuggingFace credentials from environment
+    hf_token = os.environ.get("HF_TOKEN", None)
+    hf_username = os.environ.get("HF_USERNAME", "LamTNguyen")
+    enable_hf_upload = hf_token is not None
+
     # dist_util.setup_dist()
     logger.configure(dir=DIR, mode="training", args=args, tag='')
+
+    if hf_token:
+        logger.log(f"HuggingFace upload enabled for user: {hf_username}")
+    else:
+        logger.log("HuggingFace upload disabled (no HF_TOKEN found in environment)")
 
     logger.log("creating model and diffusion...")
     model = select_model(args)(args)
@@ -62,7 +73,11 @@ def main():
         weight_decay=args.weight_decay,
         lr_anneal_steps=args.lr_anneal_steps,
         val_loader=val_loader,
-        args=args
+        args=args,
+        hf_username=hf_username,
+        hf_token=hf_token,
+        enable_hf_upload=enable_hf_upload,
+        heartbeat_interval=args.heartbeat_interval,
     ).run_loop()
 
 
@@ -100,6 +115,7 @@ def create_argparser():
         clip_denoised=True,
         use_ddim=False,
         tag=None,
+        heartbeat_interval=10.0,  # minutes between heartbeat saves (for Kaggle/Colab)
     )
     defaults.update(model_and_diffusion_defaults())
     parser = argparse.ArgumentParser()

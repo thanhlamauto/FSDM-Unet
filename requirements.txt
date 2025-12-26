@@ -84,3 +84,4 @@ wandb @ file:///home/conda/feedstock_root/build_artifacts/wandb_1622207453758/wo
 watchdog @ file:///home/conda/feedstock_root/build_artifacts/watchdog_1605984115630/work
 Werkzeug @ file:///home/conda/feedstock_root/build_artifacts/werkzeug_1621518206714/work
 zipp @ file:///home/conda/feedstock_root/build_artifacts/zipp_1614945704755/work
+huggingface-hub>=0.20.0

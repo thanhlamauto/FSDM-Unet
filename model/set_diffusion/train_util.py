@@ -1,4 +1,5 @@
 from asyncore import write
+import atexit
 import copy
 import functools
 import os
@@ -12,6 +13,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import os.path as osp
 from utils.path import set_folder, mkdirs
+from utils.hf_upload import GracefulInterruptHandler, HuggingFaceUploader, AsyncUploader, HeartbeatSaver
 
 import random
 import  model.set_diffusion.dist_util
@@ -266,6 +268,10 @@ class TrainLoop:
         lr_anneal_steps=0,
         val_loader=None,
         args=None,
+        hf_username=None,
+        hf_token=None,
+        enable_hf_upload=True,
+        heartbeat_interval=10.0,
     ):
         self.args=args
         self.val_loader=val_loader
@@ -322,7 +328,7 @@ class TrainLoop:
 
         if th.cuda.is_available():
             self.use_ddp = True
-            
+
             # self.ddp_model = DDP(
             #     self.model,
             #     device_ids=[dist_util.dev()],
@@ -339,6 +345,38 @@ class TrainLoop:
                 )
             self.use_ddp = False
             self.ddp_model = self.model
+
+        # Initialize HuggingFace uploader
+        self.hf_uploader = None
+        self.async_uploader = None
+        self.heartbeat_saver = None
+        if enable_hf_upload and hf_token and args:
+            repo_name = self._create_hf_repo_name(args, hf_username)
+            self.hf_uploader = HuggingFaceUploader(
+                repo_name=repo_name,
+                token=hf_token,
+                local_dir=logger.get_dir(),
+                enabled=True
+            )
+
+            # Use async uploader for non-blocking uploads
+            self.async_uploader = AsyncUploader(self.hf_uploader)
+            self.async_uploader.start()
+
+            # Initialize heartbeat saver for Kaggle/Colab protection
+            self.heartbeat_saver = HeartbeatSaver(
+                save_callback=self._save_heartbeat,
+                hf_uploader=self.hf_uploader,
+                interval_minutes=heartbeat_interval,
+                enabled=True
+            )
+            self.heartbeat_saver.start()
+
+        # Initialize signal handler
+        self.interrupt_handler = GracefulInterruptHandler()
+
+        # Register atexit handler for additional safety
+        atexit.register(self._emergency_save)
 
     def _load_and_sync_parameters(self):
         resume_checkpoint = find_resume_checkpoint() or self.resume_checkpoint
@@ -380,45 +418,70 @@ class TrainLoop:
             self.opt.load_state_dict(state_dict)
 
     def run_loop(self):
-        while (
-            (not self.lr_anneal_steps
-            or self.step + self.resume_step < self.lr_anneal_steps) and self.step < 200000+1
-        ):
-            cond=None
-            try:
-                batch = next(self.data)
-            except StopIteration:
-                self.data = iter(self.data)
-                batch = next(self.data)
+        # Wrap training loop with signal handler for graceful shutdown
+        with self.interrupt_handler as handler:
+            while (
+                (not self.lr_anneal_steps
+                or self.step + self.resume_step < self.lr_anneal_steps) and self.step < 200000+1
+            ):
+                # Check for interruption signal
+                if handler.interrupted:
+                    logger.log("Interrupted! Saving checkpoint before exit...")
+                    self.save()
+                    self._upload_to_hf(triggered_by_signal=True)
+                    logger.log("Checkpoint saved. Exiting gracefully.")
+                    break
 
-            self.run_step(batch, cond)
-            
-            if self.step % self.log_interval == 0:
-                # wandb
-                logger.dumpkvs(step=self.step)
-                # logger.logkv_wb("step", self.step + self.resume_step)
-                # logger.logkv_wb("samples", (self.step + self.resume_step + 1) * self.global_batch)
-            if self.step % self.save_interval == 0 and self.step > 0:
-                self.save()
-                # eval on 100 sets with ema? model
-                self.model.eval()
+                cond=None
                 try:
-                    evaluation_nll(self.args, self.model, self.data, self.step, num_samples=200, mode="indistro")
-                    evaluation_nll(self.args, self.model, self.val_loader, self.step, num_samples=100, mode="outdistro")
-                    
-                    conditional_sampling(self.args, self.model, self.data, self.step, num_samples=200, mode="indistro")
-                    conditional_sampling(self.args, self.model, self.val_loader, self.step, num_samples=200, mode="outdistro")
-                except RuntimeError:
-                    self.val_loader = iter(self.val_loader)
-                self.model.train()
+                    batch = next(self.data)
+                except StopIteration:
+                    self.data = iter(self.data)
+                    batch = next(self.data)
 
-                # Run for a finite amount of time in integration tests.
-                if os.environ.get("DIFFUSION_TRAINING_TEST", "") and self.step > 0:
-                    return
-            self.step += 1
-        # Save the last checkpoint if it wasn't already saved.
-        if (self.step - 1) % self.save_interval != 0:
-            self.save()
+                self.run_step(batch, cond)
+
+                if self.step % self.log_interval == 0:
+                    # wandb
+                    logger.dumpkvs(step=self.step)
+                    # logger.logkv_wb("step", self.step + self.resume_step)
+                    # logger.logkv_wb("samples", (self.step + self.resume_step + 1) * self.global_batch)
+                if self.step % self.save_interval == 0 and self.step > 0:
+                    self.save()
+                    # Upload to HuggingFace after save
+                    self._upload_to_hf(triggered_by_signal=False)
+
+                    # eval on 100 sets with ema? model
+                    self.model.eval()
+                    try:
+                        evaluation_nll(self.args, self.model, self.data, self.step, num_samples=200, mode="indistro")
+                        evaluation_nll(self.args, self.model, self.val_loader, self.step, num_samples=100, mode="outdistro")
+
+                        conditional_sampling(self.args, self.model, self.data, self.step, num_samples=200, mode="indistro")
+                        conditional_sampling(self.args, self.model, self.val_loader, self.step, num_samples=200, mode="outdistro")
+                    except RuntimeError:
+                        self.val_loader = iter(self.val_loader)
+                    self.model.train()
+
+                    # Run for a finite amount of time in integration tests.
+                    if os.environ.get("DIFFUSION_TRAINING_TEST", "") and self.step > 0:
+                        return
+                self.step += 1
+
+            # Save the last checkpoint if it wasn't already saved.
+            if (self.step - 1) % self.save_interval != 0:
+                self.save()
+                self._upload_to_hf(triggered_by_signal=False)
+
+            # Wait for any pending uploads to complete
+            if self.async_uploader:
+                logger.log("Waiting for pending HuggingFace uploads to complete...")
+                self.async_uploader.wait_for_completion()
+                self.async_uploader.stop()
+
+            # Stop heartbeat saver
+            if self.heartbeat_saver:
+                self.heartbeat_saver.stop()
 
         # evaluate nll for the last checkpoint using more sets
         evaluation_nll(self.args, self.model, self.data, self.step, num_samples=1000, mode="indistro")
@@ -535,6 +598,153 @@ class TrainLoop:
             th.save(self.opt.state_dict(), f)
 
         #dist.barrier()
+
+    def _create_hf_repo_name(self, args, username):
+        """
+        Create HuggingFace repo name from training args.
+        Format: {username}/FSDM-{dataset}-{encoder}
+        """
+        if username is None:
+            username = "LamTNguyen"
+
+        dataset = args.dataset if hasattr(args, 'dataset') else 'unknown'
+        encoder = args.encoder_mode if hasattr(args, 'encoder_mode') else 'unknown'
+
+        repo_name = f"{username}/FSDM-{dataset}-{encoder}"
+        return repo_name
+
+    def _upload_to_hf(self, triggered_by_signal=False):
+        """
+        Upload checkpoint to HuggingFace.
+
+        Args:
+            triggered_by_signal: If True, uses synchronous upload to ensure
+                                completion before exit. Otherwise uses async upload.
+        """
+        if not self.hf_uploader:
+            return
+
+        current_step = self.step + self.resume_step
+
+        try:
+            if triggered_by_signal or not self.async_uploader:
+                # Synchronous upload for signal-triggered saves
+                # or if async uploader not available
+                self.hf_uploader.upload_checkpoint_files(
+                    current_step,
+                    vars(self.args) if self.args else None
+                )
+            else:
+                # Asynchronous upload for regular checkpoints
+                self.async_uploader.enqueue_upload(
+                    current_step,
+                    vars(self.args) if self.args else None
+                )
+
+        except Exception as e:
+            logger.log(f"Warning: HuggingFace upload failed: {e}")
+            # Don't crash training on upload failure
+
+    def _save_heartbeat(self, is_heartbeat=True):
+        """
+        Save current training state as "latest" checkpoints.
+        Called periodically by HeartbeatSaver to prevent data loss.
+
+        Args:
+            is_heartbeat: Flag to identify heartbeat saves
+        """
+        if not self.hf_uploader:
+            return
+
+        try:
+            # Save model, EMA, and optimizer as "latest" checkpoints
+            current_step = self.step + self.resume_step
+
+            # Save main model
+            state_dict = self.mp_trainer.master_params_to_state_dict(
+                self.mp_trainer.master_params
+            )
+            latest_model = os.path.join(get_blob_logdir(), "latest_model.pt")
+            with bf.BlobFile(latest_model, "wb") as f:
+                th.save(state_dict, f)
+
+            # Save EMA models
+            for rate, params in zip(self.ema_rate, self.ema_params):
+                ema_state_dict = self.mp_trainer.master_params_to_state_dict(params)
+                latest_ema = os.path.join(get_blob_logdir(), f"latest_ema_{rate}.pt")
+                with bf.BlobFile(latest_ema, "wb") as f:
+                    th.save(ema_state_dict, f)
+
+            # Save optimizer
+            latest_opt = os.path.join(get_blob_logdir(), "latest_opt.pt")
+            with bf.BlobFile(latest_opt, "wb") as f:
+                th.save(self.opt.state_dict(), f)
+
+            # Save step info
+            step_info = {
+                "step": current_step,
+                "resume_step": self.resume_step,
+                "current_step": self.step
+            }
+            latest_info = os.path.join(get_blob_logdir(), "latest_info.pt")
+            with bf.BlobFile(latest_info, "wb") as f:
+                th.save(step_info, f)
+
+            # Upload "latest" files to HuggingFace
+            if self.hf_uploader:
+                self._upload_latest_to_hf()
+
+        except Exception as e:
+            logger.log(f"Heartbeat save failed: {e}")
+
+    def _upload_latest_to_hf(self):
+        """Upload latest checkpoint files to HuggingFace."""
+        if not self.hf_uploader or not self.hf_uploader.enabled:
+            return
+
+        try:
+            logdir = get_blob_logdir()
+            files_to_upload = []
+
+            # Collect all "latest" files
+            latest_files = [
+                "latest_model.pt",
+                "latest_opt.pt",
+                "latest_info.pt"
+            ]
+
+            # Add EMA files
+            for rate in self.ema_rate:
+                latest_files.append(f"latest_ema_{rate}.pt")
+
+            # Upload each file
+            for filename in latest_files:
+                local_path = os.path.join(logdir, filename)
+                if os.path.exists(local_path):
+                    self.hf_uploader.api.upload_file(
+                        path_or_fileobj=local_path,
+                        path_in_repo=f"latest/{filename}",
+                        repo_id=self.hf_uploader.repo_name,
+                        token=self.hf_uploader.token,
+                    )
+
+        except Exception as e:
+            logger.log(f"Failed to upload latest checkpoints: {e}")
+
+    def _emergency_save(self):
+        """
+        Emergency save called by atexit handler.
+        Attempts to save current state when Python exits unexpectedly.
+        """
+        try:
+            # Only save if training was in progress
+            if hasattr(self, 'step') and self.step > 0:
+                logger.log("Emergency save triggered (atexit handler)")
+                self._save_heartbeat(is_heartbeat=True)
+                logger.log("Emergency save completed")
+        except Exception as e:
+            # Silently fail - we're already exiting
+            pass
 
 
 def parse_resume_step_from_filename(filename):
